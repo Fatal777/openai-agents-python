@@ -7,6 +7,7 @@ import os
 import shlex
 import shutil
 import signal
+import subprocess
 import sys
 import tarfile
 import threading
@@ -28,6 +29,7 @@ from agents.sandbox import (
 from agents.sandbox.capabilities import Shell
 from agents.sandbox.errors import (
     ApplyPatchDiffError,
+    ExecTimeoutError,
     PtySessionNotFoundError,
     WorkspaceArchiveWriteError,
 )
@@ -553,6 +555,96 @@ async def test_unix_local_shell_tool_preserves_absolute_command_in_shell_source(
     assert len(outputs) == 1
     assert isinstance(outputs[0], str)
     assert "Process exited with code 0\nOutput:\nfixture:-P\n" in outputs[0]
+
+
+def _process_is_running(pid: int) -> bool:
+    # A killed child can stay a zombie until its parent or init reaps it, so check its state.
+    state = subprocess.run(
+        ["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True
+    ).stdout.strip()
+    return bool(state) and not state.startswith("Z")
+
+
+async def _wait_for_file(path: Path, task: asyncio.Task[ExecResult]) -> str:
+    deadline = time.monotonic() + 10
+    while not path.exists():
+        if task.done():
+            await task
+            pytest.fail(f"exec finished before writing {path.name}")
+        assert time.monotonic() < deadline, f"exec did not write {path.name}"
+        await asyncio.sleep(0.01)
+    return path.read_text()
+
+
+async def _assert_processes_stop(pids: list[int]) -> None:
+    deadline = time.monotonic() + 5
+    while any(_process_is_running(pid) for pid in pids):
+        assert time.monotonic() < deadline, "exec process group survived"
+        await asyncio.sleep(0.01)
+
+
+@pytest.mark.asyncio
+@pytest.mark.requires_native_macos_sandbox
+async def test_unix_local_exec_cancellation_kills_process_group(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Keep the bounded post-kill wait short; the escaped child below makes every run reach it.
+    monkeypatch.setattr(unix_local_module, "_EXEC_KILL_WAIT_SECONDS", 0.05)
+    workspace = tmp_path / "workspace"
+    pids: list[int] = []
+    client = UnixLocalSandboxClient()
+    async with await client.create(manifest=Manifest(root=str(workspace))) as session:
+        # The shell starts a sleep in its process group and a Python child that leaves the
+        # group with setsid() but keeps the output pipes open. The Python child publishes
+        # the shell, sleep, and its own PIDs only after it has left the group.
+        (workspace / "escape.py").write_text(
+            "import os, sys, time\n"
+            "os.setsid()\n"
+            "with open('pids.tmp', 'w') as f:\n"
+            "    f.write(f'{sys.argv[1]} {sys.argv[2]} {os.getpid()}')\n"
+            "os.rename('pids.tmp', 'pids')\n"
+            "time.sleep(30)\n",
+            encoding="utf-8",
+        )
+        command = f'sleep 30 & {shlex.quote(sys.executable)} escape.py "$$" "$!" & wait'
+        task = asyncio.create_task(session.exec(command, shell=True))
+        try:
+            pids = [int(pid) for pid in (await _wait_for_file(workspace / "pids", task)).split()]
+            leader_pid, sleep_pid, escaped_pid = pids
+            assert os.getpgid(sleep_pid) == leader_pid
+            assert os.getpgid(escaped_pid) != leader_pid
+
+            task.cancel()
+            # Cancellation must finish even though the escaped child still holds the pipes.
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(task, timeout=5)
+
+            await _assert_processes_stop([leader_pid, sleep_pid])
+        finally:
+            for pid in pids:
+                with contextlib.suppress(OSError):
+                    os.kill(pid, signal.SIGKILL)
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.requires_native_macos_sandbox
+async def test_unix_local_exec_timeout_kills_process_group(tmp_path: Path) -> None:
+    workspace = tmp_path / "workspace"
+    pids: list[int] = []
+    client = UnixLocalSandboxClient()
+    async with await client.create(manifest=Manifest(root=str(workspace))) as session:
+        command = 'sleep 30 & echo "$$ $!" > pids.tmp && mv pids.tmp pids; wait'
+        try:
+            with pytest.raises(ExecTimeoutError):
+                await session.exec(command, shell=True, timeout=1)
+            pids = [int(pid) for pid in (workspace / "pids").read_text().split()]
+            await _assert_processes_stop(pids)
+        finally:
+            for pid in pids:
+                with contextlib.suppress(OSError):
+                    os.kill(pid, signal.SIGKILL)
 
 
 def test_unix_local_rejects_invalid_host_environment_allowlist_configuration() -> None:

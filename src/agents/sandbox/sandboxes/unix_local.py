@@ -84,6 +84,7 @@ _DEFAULT_MANIFEST_ROOT = cast(str, Manifest.model_fields["root"].default)
 _PTY_READ_CHUNK_BYTES = 16_384
 _PTY_CHILD_SIGNAL_DEFAULTS = (signal.SIGINT, signal.SIGQUIT)
 _PTY_FD_CLOSE_GRACE_SECONDS = 0.1
+_EXEC_KILL_WAIT_SECONDS = 1.0
 _HOST_ENVIRONMENT_ALLOWLIST = frozenset(
     {
         "PATH",
@@ -125,6 +126,32 @@ def _mount_path_diagnostic_extra(mount_path: Path) -> dict[str, object]:
 def _close_fd_quietly(fd: int) -> None:
     with suppress(OSError):
         os.close(fd)
+
+
+async def _kill_exec_process_group(proc: asyncio.subprocess.Process) -> None:
+    """Kill an exec's process group and wait briefly for its leader to exit.
+
+    The wait is bounded because a descendant that left the group can keep the output pipes
+    open. A cancellation that arrives during the wait does not cut it short; it is re-raised
+    afterward.
+    """
+    with suppress(OSError):
+        os.killpg(proc.pid, signal.SIGKILL)
+
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + _EXEC_KILL_WAIT_SECONDS
+    wait_task = asyncio.ensure_future(proc.wait())
+    cancelled = False
+    try:
+        while not wait_task.done() and (remaining := deadline - loop.time()) > 0:
+            try:
+                await asyncio.wait({wait_task}, timeout=remaining)
+            except asyncio.CancelledError:
+                cancelled = True
+    finally:
+        wait_task.cancel()
+    if cancelled:
+        raise asyncio.CancelledError
 
 
 # Symlink hops followed while proving that a rebased target stays under the root. Linux
@@ -409,13 +436,13 @@ class UnixLocalSandboxSession(BaseSandboxSession):
 
             try:
                 stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout)
-            except asyncio.TimeoutError as e:
-                try:
-                    # process tree cleanup
-                    os.killpg(proc.pid, signal.SIGKILL)
-                except Exception:
-                    pass
-                raise ExecTimeoutError(command=command, timeout_s=timeout, cause=e) from e
+            except (Exception, asyncio.CancelledError) as e:
+                # The command runs in its own session, so stop its process group on timeout,
+                # cancellation, or any other early exit.
+                await _kill_exec_process_group(proc)
+                if isinstance(e, asyncio.TimeoutError):
+                    raise ExecTimeoutError(command=command, timeout_s=timeout, cause=e) from e
+                raise
         except ExecTimeoutError:
             raise
         except Exception as e:
